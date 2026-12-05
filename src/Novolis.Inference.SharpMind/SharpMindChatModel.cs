@@ -6,6 +6,7 @@ using SharpMind.Inference;
 using SharpMind.Model;
 using SharpMind.Model.Config;
 using SharpMind.Model.Format;
+using SharpMind.Tokenization;
 
 using SharpMindChatMessage = SharpMind.Inference.Chat.ChatMessage;
 using SharpMindChatMessageRole = SharpMind.Inference.Chat.ChatRole;
@@ -57,11 +58,52 @@ public sealed class SharpMindChatModel : IChatModel
     {
         ArgumentNullException.ThrowIfNull(options);
         options.Validate();
-        if (!File.Exists(options.ModelPath))
+        var prepared = PrepareModel(options);
+        try
         {
-            throw new FileNotFoundException($"SharpMind model file was not found: {options.ModelPath}", options.ModelPath);
+            var started = StartSession(options, prepared);
+            return new SharpMindChatModel(options, prepared.Weights, started.Model, started.Session);
         }
+        catch
+        {
+            prepared.Weights.Dispose();
+            throw;
+        }
+    }
 
+    private readonly record struct PreparedModel(
+        TransformerWeights Weights,
+        SharpMindConfig Config,
+        ModelMetaData Meta,
+        Tokenizer Tokenizer);
+
+    private readonly record struct StartedSession(Transformer Model, SharpMindChatSession Session);
+
+    private static PreparedModel PrepareModel(SharpMindChatModelOptions options)
+    {
+        if (!File.Exists(options.ModelPath))
+            throw new FileNotFoundException($"SharpMind model file was not found: {options.ModelPath}", options.ModelPath);
+
+        var loaded = ReadModelFiles(options);
+        if (loaded.Tokenizer is null)
+            throw new InvalidOperationException("The SharpMind model did not provide tokenizer data and no external tokenizer could be loaded.");
+
+        var hardwareTier = MapHardwareTier(options.HardwareTier);
+        var sharpConfig = loaded.Config.ForModel(hardwareTier);
+        var quantizationOps = QuantizationFactory.Create(sharpConfig.ResolvedHardware);
+        var weights = ModelFactory.CreateWeights(
+            loaded.Config,
+            sharpConfig,
+            quantizationOps,
+            options.ModelPath,
+            MapLoadMode(options.LoadMode));
+        return new PreparedModel(weights, sharpConfig, loaded.Meta, loaded.Tokenizer);
+    }
+
+    private readonly record struct LoadedFiles(ModelConfig Config, ModelMetaData Meta, Tokenizer? Tokenizer);
+
+    private static LoadedFiles ReadModelFiles(SharpMindChatModelOptions options)
+    {
         var extension = Path.GetExtension(options.ModelPath);
         var format = ModelFormatHelpers.GetFormatForExtension(extension)
             ?? throw new NotSupportedException($"SharpMind does not recognize model extension '{extension}'.");
@@ -72,36 +114,18 @@ public sealed class SharpMindChatModel : IChatModel
             out var meta,
             out var modelConfig,
             out var tokenizer);
-        if (tokenizer is null)
-        {
-            throw new InvalidOperationException("The SharpMind model did not provide tokenizer data and no external tokenizer could be loaded.");
-        }
+        return new LoadedFiles(modelConfig, meta, tokenizer);
+    }
 
-        var hardwareTier = MapHardwareTier(options.HardwareTier);
-        var sharpConfig = modelConfig.ForModel(hardwareTier);
-        var quantizationOps = QuantizationFactory.Create(sharpConfig.ResolvedHardware);
-        var weights = ModelFactory.CreateWeights(
-            modelConfig,
-            sharpConfig,
-            quantizationOps,
-            options.ModelPath,
-            MapLoadMode(options.LoadMode));
-
-        try
-        {
-            weights.GgufMeta = meta;
-            weights.InitializeWeights();
-            var model = ModelFactory.CreateTransformer(weights, sharpConfig);
-            var session = new SharpMindChatSession(model, tokenizer, meta, seed: options.Seed);
-            ApplyOptions(session, options.GenerationOptions);
-            session.InitializeChat();
-            return new SharpMindChatModel(options, weights, model, session);
-        }
-        catch
-        {
-            weights.Dispose();
-            throw;
-        }
+    private static StartedSession StartSession(SharpMindChatModelOptions options, PreparedModel prepared)
+    {
+        prepared.Weights.GgufMeta = prepared.Meta;
+        prepared.Weights.InitializeWeights();
+        var model = ModelFactory.CreateTransformer(prepared.Weights, prepared.Config);
+        var session = new SharpMindChatSession(model, prepared.Tokenizer, prepared.Meta, seed: options.Seed);
+        ApplyOptions(session, options.GenerationOptions);
+        session.InitializeChat();
+        return new StartedSession(model, session);
     }
 
     /// <inheritdoc />
